@@ -106,6 +106,8 @@ function loadData() {
         console.error("Gagal membaca data belanja:", error);
         toast("Data belanja tidak dapat dibaca.");
     }
+
+    migrateStoredDates();
 }
 
 function save() {
@@ -171,6 +173,82 @@ function today() {
         String(date.getMonth() + 1).padStart(2, "0"),
         String(date.getDate()).padStart(2, "0")
     ].join("-");
+}
+
+// Menghasilkan nilai datetime-local berdasarkan zona waktu perangkat.
+function localDateTimeValue(date = new Date()) {
+    const pad = value => String(value).padStart(2, "0");
+    return date.getFullYear() + "-" + pad(date.getMonth() + 1) + "-" +
+        pad(date.getDate()) + "T" + pad(date.getHours()) + ":" + pad(date.getMinutes());
+}
+
+function minimumDateTimeValue() {
+    const date = new Date();
+    if (date.getSeconds() > 0 || date.getMilliseconds() > 0) {
+        date.setMinutes(date.getMinutes() + 1);
+    }
+    date.setSeconds(0, 0);
+    return localDateTimeValue(date);
+}
+
+function dateFromLocalDateTime(value) {
+    if (!value) return null;
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? null : date;
+}
+
+function formatDateTime(value) {
+    const date = dateFromLocalDateTime(value);
+    if (!date) return "-";
+    return date.toLocaleString("id-ID", {
+        day: "numeric", month: "long", year: "numeric",
+        hour: "2-digit", minute: "2-digit", hour12: false
+    });
+}
+
+function getCreatedAtFromId(id) {
+    if (typeof id !== "string" || id.length < 15) return null;
+    const timestamp = Number.parseInt(id.slice(0, 8), 36);
+    if (!Number.isFinite(timestamp) || timestamp < 1500000000000) return null;
+    const date = new Date(timestamp);
+    return Number.isNaN(date.getTime()) ? null : date;
+}
+
+function migrateStoredDates() {
+    let changed = false;
+
+    db.lists.forEach(list => {
+        if (!list.createdAt) {
+            const created = getCreatedAtFromId(list.id);
+            if (created) {
+                list.createdAt = created.toISOString();
+                changed = true;
+            }
+        }
+
+        if (!list.scheduledAt) {
+            const created = list.createdAt ? new Date(list.createdAt) : null;
+            if (created && !Number.isNaN(created.getTime())) {
+                list.scheduledAt = localDateTimeValue(created);
+                list.date = [
+                    created.getFullYear(),
+                    String(created.getMonth() + 1).padStart(2, "0"),
+                    String(created.getDate()).padStart(2, "0")
+                ].join("-");
+                changed = true;
+            } else if (list.date) {
+                list.scheduledAt = list.date + "T00:00";
+                changed = true;
+            }
+        }
+    });
+
+    if (changed) save();
+}
+
+function isPastDateTime(value) {
+    const selected = dateFromLocalDateTime(value);
+    return !selected || selected.getTime() < Date.now();
 }
 
 function rp(value) {
@@ -347,9 +425,10 @@ function listForm(id = null) {
             "</div>" +
             '<div class="two">' +
                 '<div class="f">' +
-                    '<label for="listDate">Tanggal belanja *</label>' +
-                    '<input id="listDate" type="date" name="date" required value="' +
-                        esc(list.date) + '">' +
+                    '<label for="listDate">Tanggal dan waktu belanja *</label>' +
+                    '<input id="listDate" type="datetime-local" name="scheduledAt" ' +
+                        'required min="' + esc(minimumDateTimeValue()) + '" value="' +
+                        esc(list.scheduledAt || (list.date ? list.date + "T00:00" : minimumDateTimeValue())) + '">' +
                 "</div>" +
                 '<div class="f">' +
                     '<label for="listStore">Tempat belanja</label>' +
@@ -379,17 +458,32 @@ function listForm(id = null) {
 
         const form = event.currentTarget;
         const name = form.elements.namedItem("name").value.trim();
-        const date = form.elements.namedItem("date").value;
+        const scheduledAt = form.elements.namedItem("scheduledAt").value;
+        const selectedDate = dateFromLocalDateTime(scheduledAt);
+        const date = selectedDate
+            ? [
+                selectedDate.getFullYear(),
+                String(selectedDate.getMonth() + 1).padStart(2, "0"),
+                String(selectedDate.getDate()).padStart(2, "0")
+            ].join("-")
+            : "";
 
-        if (!name || !date) {
+        if (!name || !scheduledAt) {
             document.getElementById("listError").textContent =
                 "Nama daftar dan tanggal wajib diisi.";
+            return;
+        }
+
+        if (!selectedDate || isPastDateTime(scheduledAt)) {
+            document.getElementById("listError").textContent =
+                "Pilih tanggal dan waktu sekarang atau waktu yang akan datang.";
             return;
         }
 
         if (existing) {
             existing.name = name;
             existing.date = date;
+            existing.scheduledAt = scheduledAt;
             existing.store = form.elements.namedItem("store").value.trim();
             existing.note = form.elements.namedItem("note").value.trim();
 
@@ -399,6 +493,8 @@ function listForm(id = null) {
                 id: uid(),
                 name,
                 date,
+                scheduledAt,
+                createdAt: new Date().toISOString(),
                 store: form.elements.namedItem("store").value.trim(),
                 note: form.elements.namedItem("note").value.trim(),
                 items: []
@@ -604,6 +700,8 @@ function copyList(listId) {
     copy.id = uid();
     copy.name = original.name + " (Salinan)";
     copy.date = today();
+    copy.scheduledAt = minimumDateTimeValue();
+    copy.createdAt = new Date().toISOString();
 
     copy.items = copy.items.map(item => ({
         ...item,
@@ -647,7 +745,7 @@ function listCard(list) {
                 (complete ? "Selesai" : "Berjalan") +
             "</span>" +
         "</div>" +
-        '<div class="sub">' + fdate(list.date) +
+        '<div class="sub">' + formatDateTime(list.scheduledAt || (list.date + "T00:00")) +
             (list.store ? " · " + esc(list.store) : "") +
         "</div>" +
         '<div class="bar"><i style="width:' + summary.pct + '%"></i></div>' +
@@ -801,7 +899,7 @@ function vDetail() {
     '<section class="top" style="margin-top:24px">' +
         "<div>" +
             "<h1>" + esc(list.name) + "</h1>" +
-            '<div class="sub">' + fdate(list.date) +
+            '<div class="sub">' + formatDateTime(list.scheduledAt || (list.date + "T00:00")) +
                 (list.store ? " · " + esc(list.store) : "") +
             "</div>" +
             (list.note
@@ -880,7 +978,7 @@ function vHist() {
         return "<tr>" +
             '<td><button type="button" class="history-link" onclick="go(\'detail\',\'' +
                 esc(list.id) + '\')">' + esc(list.name) + "</button></td>" +
-            "<td>" + fdate(list.date) + "</td>" +
+            "<td>" + formatDateTime(list.scheduledAt || (list.date + "T00:00")) + "</td>" +
             "<td>" + esc(list.store || "-") + "</td>" +
             "<td>" + summary.n + "</td>" +
             "<td>" + rp(summary.total) + "</td>" +
