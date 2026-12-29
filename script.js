@@ -86,6 +86,7 @@ const state = {
 };
 
 let toastTimer = null;
+let dateTimeTimer = null;
 
 /* =========================================
    STORAGE
@@ -124,6 +125,7 @@ function save() {
 function loadTheme() {
     try {
         const savedTheme = localStorage.getItem(THEME_KEY);
+
         return THEMES.some(theme => theme.id === savedTheme)
             ? savedTheme
             : DEFAULT_THEME;
@@ -175,42 +177,110 @@ function today() {
     ].join("-");
 }
 
-// Menghasilkan nilai datetime-local berdasarkan zona waktu perangkat.
 function localDateTimeValue(date = new Date()) {
     const pad = value => String(value).padStart(2, "0");
-    return date.getFullYear() + "-" + pad(date.getMonth() + 1) + "-" +
-        pad(date.getDate()) + "T" + pad(date.getHours()) + ":" + pad(date.getMinutes());
+
+    return date.getFullYear() + "-" +
+        pad(date.getMonth() + 1) + "-" +
+        pad(date.getDate()) + "T" +
+        pad(date.getHours()) + ":" +
+        pad(date.getMinutes());
 }
 
 function minimumDateTimeValue() {
     const date = new Date();
+
     if (date.getSeconds() > 0 || date.getMilliseconds() > 0) {
         date.setMinutes(date.getMinutes() + 1);
     }
+
     date.setSeconds(0, 0);
+
     return localDateTimeValue(date);
 }
 
 function dateFromLocalDateTime(value) {
-    if (!value) return null;
-    const date = new Date(value);
-    return Number.isNaN(date.getTime()) ? null : date;
+    if (typeof value !== "string") return null;
+
+    const match = value.match(
+        /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/
+    );
+
+    if (!match) return null;
+
+    const [, year, month, day, hour, minute] = match;
+    const date = new Date(
+        Number(year),
+        Number(month) - 1,
+        Number(day),
+        Number(hour),
+        Number(minute),
+        0,
+        0
+    );
+
+    if (
+        date.getFullYear() !== Number(year) ||
+        date.getMonth() + 1 !== Number(month) ||
+        date.getDate() !== Number(day) ||
+        date.getHours() !== Number(hour) ||
+        date.getMinutes() !== Number(minute)
+    ) {
+        return null;
+    }
+
+    return date;
 }
 
 function formatDateTime(value) {
     const date = dateFromLocalDateTime(value);
+
     if (!date) return "-";
+
     return date.toLocaleString("id-ID", {
-        day: "numeric", month: "long", year: "numeric",
-        hour: "2-digit", minute: "2-digit", hour12: false
+        day: "numeric",
+        month: "long",
+        year: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false
+    });
+}
+
+function formatCreatedAt(value) {
+    if (!value) {
+        return "Waktu penambahan tidak tersedia";
+    }
+
+    const date = new Date(value);
+
+    if (Number.isNaN(date.getTime())) {
+        return "Waktu penambahan tidak tersedia";
+    }
+
+    return "Ditambahkan: " + date.toLocaleString("id-ID", {
+        day: "numeric",
+        month: "long",
+        year: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false
     });
 }
 
 function getCreatedAtFromId(id) {
-    if (typeof id !== "string" || id.length < 15) return null;
+    if (typeof id !== "string" || id.length < 15) {
+        return null;
+    }
+
     const timestamp = Number.parseInt(id.slice(0, 8), 36);
-    if (!Number.isFinite(timestamp) || timestamp < 1500000000000) return null;
+
+    if (!Number.isFinite(timestamp) || timestamp < 1500000000000) {
+        return null;
+    }
+
     const date = new Date(timestamp);
+
     return Number.isNaN(date.getTime()) ? null : date;
 }
 
@@ -218,16 +288,28 @@ function migrateStoredDates() {
     let changed = false;
 
     db.lists.forEach(list => {
+        if (!Array.isArray(list.items)) {
+            list.items = [];
+            changed = true;
+        }
+
+        // ID lama menyimpan timestamp saat daftar dibuat.
         if (!list.createdAt) {
             const created = getCreatedAtFromId(list.id);
+
             if (created) {
                 list.createdAt = created.toISOString();
                 changed = true;
             }
         }
 
+        // Jika jadwal lama belum memiliki jam, gunakan waktu pembuatan
+        // yang tersimpan pada ID atau createdAt, bukan waktu saat aplikasi dibuka.
         if (!list.scheduledAt) {
-            const created = list.createdAt ? new Date(list.createdAt) : null;
+            const created = list.createdAt
+                ? new Date(list.createdAt)
+                : getCreatedAtFromId(list.id);
+
             if (created && !Number.isNaN(created.getTime())) {
                 list.scheduledAt = localDateTimeValue(created);
                 list.date = [
@@ -237,17 +319,49 @@ function migrateStoredDates() {
                 ].join("-");
                 changed = true;
             } else if (list.date) {
+                // Data lama tanpa timestamp tetap mempertahankan tanggal
+                // yang tersedia. Jam tidak dapat dipastikan dari data lama.
                 list.scheduledAt = list.date + "T00:00";
                 changed = true;
             }
         }
+
+        const scheduled = dateFromLocalDateTime(list.scheduledAt);
+
+        if (scheduled) {
+            const scheduledDate = [
+                scheduled.getFullYear(),
+                String(scheduled.getMonth() + 1).padStart(2, "0"),
+                String(scheduled.getDate()).padStart(2, "0")
+            ].join("-");
+
+            if (list.date !== scheduledDate) {
+                list.date = scheduledDate;
+                changed = true;
+            }
+        }
+
+        list.items.forEach(item => {
+            // ID barang yang dibuat oleh aplikasi berisi waktu saat barang
+            // ditambahkan. Gunakan waktu tersebut untuk data Local Storage lama.
+            if (!item.createdAt) {
+                const created = getCreatedAtFromId(item.id);
+
+                if (created) {
+                    item.createdAt = created.toISOString();
+                    changed = true;
+                }
+            }
+        });
     });
 
-    if (changed) save();
+    if (changed) {
+        save();
+    }
 }
-
 function isPastDateTime(value) {
     const selected = dateFromLocalDateTime(value);
+
     return !selected || selected.getTime() < Date.now();
 }
 
@@ -310,6 +424,7 @@ function stats(list) {
 
     result.left = result.n - result.done;
     result.leftTotal = result.total - result.doneTotal;
+
     result.pct = result.n
         ? Math.round(result.done / result.n * 100)
         : 0;
@@ -319,6 +434,8 @@ function stats(list) {
 
 function toast(message) {
     const element = document.getElementById("toast");
+
+    if (!element) return;
 
     element.textContent = message;
     element.classList.add("show");
@@ -339,9 +456,87 @@ function go(page, id = null) {
     state.openId = id;
 
     render();
-    window.scrollTo({ top: 0, behavior: "smooth" });
 
-    document.getElementById("sidebar").classList.remove("open");
+    window.scrollTo({
+        top: 0,
+        behavior: "smooth"
+    });
+
+    document.getElementById("sidebar")?.classList.remove("open");
+}
+
+/* =========================================
+   DATE AND TIME CONTROLS
+   ========================================= */
+
+function getDateTimeParts(value) {
+    const date = dateFromLocalDateTime(value) || new Date();
+
+    return {
+        date: date.getFullYear() + "-" +
+            String(date.getMonth() + 1).padStart(2, "0") + "-" +
+            String(date.getDate()).padStart(2, "0"),
+        time: String(date.getHours()).padStart(2, "0") + ":" +
+            String(date.getMinutes()).padStart(2, "0")
+    };
+}
+
+function buildDateTimeControls(value) {
+    const selected = getDateTimeParts(value);
+
+    return `
+        <div class="date-time-picker">
+            <div class="picker-group">
+                <label class="picker-heading" for="dateValue">Date</label>
+                <div class="picker-input-wrap">
+                    <input class="picker-input" id="dateValue" name="dateValue"
+                        type="date" value="${selected.date}" required>
+                </div>
+            </div>
+
+            <div class="picker-group">
+                <label class="picker-heading" for="timeValue">Time</label>
+                <div class="picker-input-wrap time-input-wrap">
+                    <input class="picker-input" id="timeValue" name="timeValue"
+                        type="time" value="${selected.time}" step="60" required>
+                </div>
+            </div>
+        </div>
+    `;
+}
+
+function getDateTimeValue(form) {
+    const date = form.elements.namedItem("dateValue")?.value;
+    const time = form.elements.namedItem("timeValue")?.value;
+
+    if (!date || !time) return "";
+    return date + "T" + time;
+}
+
+function refreshDateTimeControls(form) {
+    refreshDateTimeAvailability(form);
+}
+
+function refreshDateTimeAvailability(form) {
+    if (!form || !form.isConnected) return;
+
+    const dateInput = form.elements.namedItem("dateValue");
+    const timeInput = form.elements.namedItem("timeValue");
+    if (!dateInput || !timeInput) return;
+
+    const now = new Date();
+    const todayValue = now.getFullYear() + "-" +
+        String(now.getMonth() + 1).padStart(2, "0") + "-" +
+        String(now.getDate()).padStart(2, "0");
+
+    dateInput.min = todayValue;
+
+    if (dateInput.value === todayValue) {
+        timeInput.min = String(now.getHours()).padStart(2, "0") + ":" +
+            String(now.getMinutes()).padStart(2, "0");
+    } else {
+        timeInput.min = "00:00";
+    }
 }
 
 /* =========================================
@@ -350,6 +545,12 @@ function go(page, id = null) {
 
 function closeModal() {
     document.getElementById("modal").innerHTML = "";
+    document.removeEventListener("keydown", handleModalEscape);
+
+    if (dateTimeTimer) {
+        clearInterval(dateTimeTimer);
+        dateTimeTimer = null;
+    }
 }
 
 function openModal(content) {
@@ -363,16 +564,18 @@ function openModal(content) {
     const backdrop = document.getElementById("modalBackdrop");
 
     backdrop.addEventListener("click", event => {
-        if (event.target === backdrop) closeModal();
+        if (event.target === backdrop) {
+            closeModal();
+        }
     });
 
+    document.removeEventListener("keydown", handleModalEscape);
     document.addEventListener("keydown", handleModalEscape);
 }
 
 function handleModalEscape(event) {
     if (event.key === "Escape") {
         closeModal();
-        document.removeEventListener("keydown", handleModalEscape);
     }
 }
 
@@ -411,31 +614,41 @@ function listForm(id = null) {
     const list = existing || {
         name: "",
         date: today(),
+        scheduledAt: minimumDateTimeValue(),
         store: "",
         note: ""
     };
 
+    const dateValue = list.scheduledAt ||
+        (list.date
+            ? list.date + "T00:00"
+            : minimumDateTimeValue());
+
     openModal(
         "<h3>" + (id ? "Edit Daftar Belanja" : "Buat Daftar Belanja") + "</h3>" +
+
         '<form id="listForm">' +
+
             '<div class="f">' +
                 '<label for="listName">Nama daftar *</label>' +
                 '<input id="listName" name="name" required maxlength="100" value="' +
                     esc(list.name) + '" placeholder="Belanja Bulanan">' +
             "</div>" +
-            '<div class="two">' +
-                '<div class="f">' +
-                    '<label for="listDate">Tanggal dan waktu belanja *</label>' +
-                    '<input id="listDate" type="datetime-local" name="scheduledAt" ' +
-                        'required min="' + esc(minimumDateTimeValue()) + '" value="' +
-                        esc(list.scheduledAt || (list.date ? list.date + "T00:00" : minimumDateTimeValue())) + '">' +
+
+            '<div class="f">' +
+                '<label>Deadline *</label>' +
+                '<div id="dateTimeControls">' +
+                    buildDateTimeControls(dateValue) +
                 "</div>" +
-                '<div class="f">' +
-                    '<label for="listStore">Tempat belanja</label>' +
-                    '<input id="listStore" name="store" maxlength="100" value="' +
-                        esc(list.store) + '" placeholder="Supermarket">' +
-                "</div>" +
+                '<small class="item-time">Waktu mengikuti jam lokal perangkat. Tanggal dan jam yang sudah lewat tidak dapat dipilih.</small>' +
             "</div>" +
+
+            '<div class="f">' +
+                '<label for="listStore">Tempat belanja</label>' +
+                '<input id="listStore" name="store" maxlength="100" value="' +
+                    esc(list.store) + '" placeholder="Supermarket">' +
+            "</div>" +
+
             '<div class="f">' +
                 '<label for="listNote">Catatan</label>' +
                 '<textarea id="listNote" name="note" maxlength="1000" rows="3" ' +
@@ -443,42 +656,77 @@ function listForm(id = null) {
                     esc(list.note) +
                 "</textarea>" +
             "</div>" +
+
             '<div class="err" id="listError" role="alert"></div>' +
+
             '<div class="acts">' +
                 '<button type="button" class="btn alt" id="listCancel">Batal</button>' +
-                '<button type="submit" class="btn">' + icon("check") + " Simpan</button>" +
+                '<button type="submit" class="btn">' +
+                    icon("check") + " Simpan" +
+                "</button>" +
             "</div>" +
+
         "</form>"
     );
 
+    const form = document.getElementById("listForm");
+
     document.getElementById("listCancel").onclick = closeModal;
 
-    document.getElementById("listForm").onsubmit = event => {
+    form.addEventListener("change", event => {
+        if (
+            ["dateValue", "timeValue"]
+                .includes(event.target.name)
+        ) {
+            refreshDateTimeControls(form);
+            refreshDateTimeAvailability(form);
+        }
+    });
+
+    if (dateTimeTimer) {
+        clearInterval(dateTimeTimer);
+    }
+
+    // Perbarui pilihan secara berkala agar menit yang sudah lewat
+    // tidak tetap dapat dipilih ketika modal dibiarkan terbuka.
+    dateTimeTimer = setInterval(() => {
+        refreshDateTimeAvailability(form);
+    }, 15000);
+
+    form.onsubmit = event => {
         event.preventDefault();
 
-        const form = event.currentTarget;
         const name = form.elements.namedItem("name").value.trim();
-        const scheduledAt = form.elements.namedItem("scheduledAt").value;
+        const scheduledAt = getDateTimeValue(form);
         const selectedDate = dateFromLocalDateTime(scheduledAt);
-        const date = selectedDate
-            ? [
-                selectedDate.getFullYear(),
-                String(selectedDate.getMonth() + 1).padStart(2, "0"),
-                String(selectedDate.getDate()).padStart(2, "0")
-            ].join("-")
-            : "";
+        const error = document.getElementById("listError");
 
         if (!name || !scheduledAt) {
-            document.getElementById("listError").textContent =
-                "Nama daftar dan tanggal wajib diisi.";
+            error.textContent =
+                "Nama daftar dan tanggal belanja wajib diisi.";
             return;
         }
 
-        if (!selectedDate || isPastDateTime(scheduledAt)) {
-            document.getElementById("listError").textContent =
+        if (!selectedDate) {
+            error.textContent =
+                "Tanggal atau waktu yang dipilih tidak valid.";
+            return;
+        }
+
+        const unchangedSchedule = existing &&
+            scheduledAt === existing.scheduledAt;
+
+        if (!unchangedSchedule && isPastDateTime(scheduledAt)) {
+            error.textContent =
                 "Pilih tanggal dan waktu sekarang atau waktu yang akan datang.";
             return;
         }
+
+        const date = [
+            selectedDate.getFullYear(),
+            String(selectedDate.getMonth() + 1).padStart(2, "0"),
+            String(selectedDate.getDate()).padStart(2, "0")
+        ].join("-");
 
         if (existing) {
             existing.name = name;
@@ -501,6 +749,7 @@ function listForm(id = null) {
             };
 
             db.lists.push(newList);
+
             state.openId = newList.id;
             state.page = "detail";
 
@@ -542,64 +791,124 @@ function itemForm(listId, itemId = null) {
         cat: CATEGORIES[0],
         price: "",
         qty: 1,
-        note: ""
+        note: "",
+        createdAt: new Date().toISOString()
     };
+
+    const itemDateValue = item.createdAt
+        ? localDateTimeValue(new Date(item.createdAt))
+        : localDateTimeValue();
 
     const options = CATEGORIES.map(category =>
         '<option value="' + esc(category) + '"' +
-        (category === item.cat ? " selected" : "") + ">" +
-        esc(category) + "</option>"
+        (category === item.cat ? " selected" : "") +
+        ">" + esc(category) + "</option>"
     ).join("");
 
     openModal(
         "<h3>" + (itemId ? "Edit Barang" : "Tambah Barang") + "</h3>" +
+
         '<form id="itemForm">' +
+
             '<div class="f">' +
                 '<label for="itemName">Nama barang *</label>' +
                 '<input id="itemName" name="name" required maxlength="150" value="' +
                     esc(item.name) + '" placeholder="Nama barang">' +
             "</div>" +
+
             '<div class="f">' +
                 '<label for="itemCategory">Kategori</label>' +
-                '<select id="itemCategory" name="cat">' + options + "</select>" +
+                '<select id="itemCategory" name="cat">' +
+                    options +
+                "</select>" +
             "</div>" +
+
             '<div class="two">' +
                 '<div class="f">' +
                     '<label for="itemPrice">Harga satuan (Rp) *</label>' +
                     '<input id="itemPrice" type="number" name="price" min="0" ' +
                         'step="any" required value="' + esc(item.price) + '">' +
                 "</div>" +
+
                 '<div class="f">' +
                     '<label for="itemQty">Jumlah *</label>' +
                     '<input id="itemQty" type="number" name="qty" min="1" step="1" ' +
                         'required value="' + esc(item.qty) + '">' +
                 "</div>" +
             "</div>" +
+
+            '<div class="f">' +
+                '<label>Waktu Penambahan Barang *</label>' +
+                '<div id="dateTimeControls">' +
+                    buildDateTimeControls(itemDateValue) +
+                "</div>" +
+                '<small class="item-time">Gunakan tanggal dan waktu lokal perangkat. Untuk barang baru, waktu yang sudah lewat tidak dapat dipilih.</small>' +
+            "</div>" +
+
             '<div class="f">' +
                 '<label for="itemNote">Catatan</label>' +
                 '<input id="itemNote" name="note" maxlength="500" value="' +
                     esc(item.note) + '" placeholder="Opsional">' +
             "</div>" +
+
             '<div class="err" id="itemError" role="alert"></div>' +
+
             '<div class="acts">' +
                 '<button type="button" class="btn alt" id="itemCancel">Batal</button>' +
-                '<button type="submit" class="btn">' + icon("check") + " Simpan</button>" +
+                '<button type="submit" class="btn">' +
+                    icon("check") + " Simpan" +
+                "</button>" +
             "</div>" +
+
         "</form>"
     );
 
     document.getElementById("itemCancel").onclick = closeModal;
 
-    document.getElementById("itemForm").onsubmit = event => {
+    const form = document.getElementById("itemForm");
+
+    form.addEventListener("change", event => {
+        if (
+            ["dateValue", "timeValue"]
+                .includes(event.target.name)
+        ) {
+            refreshDateTimeControls(form);
+            refreshDateTimeAvailability(form);
+        }
+    });
+
+    if (dateTimeTimer) {
+        clearInterval(dateTimeTimer);
+    }
+
+    dateTimeTimer = setInterval(() => {
+        refreshDateTimeAvailability(form);
+    }, 15000);
+
+    form.onsubmit = event => {
         event.preventDefault();
 
         const form = event.currentTarget;
+
         const name = form.elements.namedItem("name").value.trim();
         const category = form.elements.namedItem("cat").value;
         const price = Number(form.elements.namedItem("price").value);
         const quantity = Number(form.elements.namedItem("qty").value);
         const note = form.elements.namedItem("note").value.trim();
+        const createdAtValue = getDateTimeValue(form);
+        const createdAtDate = dateFromLocalDateTime(createdAtValue);
+
         const error = document.getElementById("itemError");
+
+        if (!createdAtDate) {
+            error.textContent = "Tanggal dan waktu penambahan tidak valid.";
+            return;
+        }
+
+        if (!existing && isPastDateTime(createdAtValue)) {
+            error.textContent = "Pilih waktu sekarang atau waktu yang akan datang.";
+            return;
+        }
 
         if (!name) {
             error.textContent = "Nama barang wajib diisi.";
@@ -607,12 +916,14 @@ function itemForm(listId, itemId = null) {
         }
 
         if (!Number.isFinite(price) || price < 0) {
-            error.textContent = "Harga harus berupa angka nol atau lebih.";
+            error.textContent =
+                "Harga harus berupa angka nol atau lebih.";
             return;
         }
 
         if (!Number.isInteger(quantity) || quantity < 1) {
-            error.textContent = "Jumlah harus berupa bilangan bulat minimal satu.";
+            error.textContent =
+                "Jumlah harus berupa bilangan bulat minimal satu.";
             return;
         }
 
@@ -622,6 +933,7 @@ function itemForm(listId, itemId = null) {
             existing.price = price;
             existing.qty = quantity;
             existing.note = note;
+            existing.createdAt = createdAtDate.toISOString();
 
             toast("Barang berhasil diperbarui.");
         } else {
@@ -632,7 +944,8 @@ function itemForm(listId, itemId = null) {
                 price,
                 qty: quantity,
                 note,
-                done: false
+                done: false,
+                createdAt: createdAtDate.toISOString()
             });
 
             toast("Barang berhasil ditambahkan.");
@@ -653,28 +966,36 @@ function itemForm(listId, itemId = null) {
 
 function toggle(listId, itemId) {
     const list = find(listId);
+
     if (!list) return;
 
     const item = list.items.find(entry => entry.id === itemId);
+
     if (!item) return;
 
     item.done = !item.done;
 
-    if (save()) render();
+    if (save()) {
+        render();
+    }
 }
 
 function delItem(listId, itemId) {
-    confirmBox("Apakah Anda yakin ingin menghapus barang ini?", () => {
-        const list = find(listId);
-        if (!list) return;
+    confirmBox(
+        "Apakah Anda yakin ingin menghapus barang ini?",
+        () => {
+            const list = find(listId);
 
-        list.items = list.items.filter(item => item.id !== itemId);
+            if (!list) return;
 
-        if (save()) {
-            toast("Barang berhasil dihapus.");
-            render();
+            list.items = list.items.filter(item => item.id !== itemId);
+
+            if (save()) {
+                toast("Barang berhasil dihapus.");
+                render();
+            }
         }
-    });
+    );
 }
 
 function delList(listId) {
@@ -693,6 +1014,7 @@ function delList(listId) {
 
 function copyList(listId) {
     const original = find(listId);
+
     if (!original) return;
 
     const copy = JSON.parse(JSON.stringify(original));
@@ -706,7 +1028,8 @@ function copyList(listId) {
     copy.items = copy.items.map(item => ({
         ...item,
         id: uid(),
-        done: false
+        done: false,
+        createdAt: new Date().toISOString()
     }));
 
     db.lists.push(copy);
@@ -733,27 +1056,37 @@ function emptyBox(message) {
 
 function listCard(list) {
     const summary = stats(list);
+
     const complete = summary.n > 0 && summary.pct === 100;
 
     return '<article class="card list-card" role="button" tabindex="0" ' +
         'onclick="go(\'detail\',\'' + esc(list.id) + '\')" ' +
         'onkeydown="if(event.key===\'Enter\'||event.key===\' \'){event.preventDefault();go(\'detail\',\'' +
             esc(list.id) + '\')}">' +
+
         '<div class="row" style="justify-content:space-between">' +
             "<h3>" + esc(list.name) + "</h3>" +
             '<span class="tag' + (complete ? " ok" : "") + '">' +
                 (complete ? "Selesai" : "Berjalan") +
             "</span>" +
         "</div>" +
-        '<div class="sub">' + formatDateTime(list.scheduledAt || (list.date + "T00:00")) +
+
+        '<div class="sub">' +
+            formatDateTime(list.scheduledAt || (list.date + "T00:00")) +
             (list.store ? " · " + esc(list.store) : "") +
         "</div>" +
+
         '<div class="bar"><i style="width:' + summary.pct + '%"></i></div>' +
-        '<div class="sub">' + summary.done + "/" + summary.n +
-            " barang selesai · " + summary.pct + "%</div>" +
+
+        '<div class="sub">' +
+            summary.done + "/" + summary.n +
+            " barang selesai · " + summary.pct + "%" +
+        "</div>" +
+
         '<div style="margin-top:12px;font-size:15px;font-weight:800">' +
             rp(summary.total) +
         "</div>" +
+
     "</article>";
 }
 
@@ -762,16 +1095,22 @@ function listCard(list) {
    ========================================= */
 
 function vDash() {
-    const totals = { n: 0, done: 0, total: 0 };
+    const totals = {
+        n: 0,
+        done: 0,
+        total: 0
+    };
 
     db.lists.forEach(list => {
         const summary = stats(list);
+
         totals.n += summary.n;
         totals.done += summary.done;
         totals.total += summary.total;
     });
 
     const hour = new Date().getHours();
+
     const greeting = hour < 11
         ? "Selamat pagi"
         : hour < 15
@@ -785,6 +1124,7 @@ function vDash() {
         .slice(0, 3);
 
     return '<section class="top">' +
+
         "<div>" +
             "<h1>" + greeting + "</h1>" +
             '<div class="sub">' +
@@ -796,34 +1136,52 @@ function vDash() {
                 }) +
             "</div>" +
         "</div>" +
+
         '<button class="btn" type="button" onclick="listForm()">' +
             icon("plus") + " Buat Daftar Belanja" +
         "</button>" +
+
     "</section>" +
 
     '<section class="grid" aria-label="Statistik belanja">' +
+
         '<div class="card stat"><span>Daftar belanja</span><b>' +
-            db.lists.length + "</b></div>" +
+            db.lists.length +
+        "</b></div>" +
+
         '<div class="card stat"><span>Total barang</span><b>' +
-            totals.n + "</b></div>" +
+            totals.n +
+        "</b></div>" +
+
         '<div class="card stat"><span>Sudah di troli</span><b>' +
-            totals.done + "</b></div>" +
+            totals.done +
+        "</b></div>" +
+
         '<div class="card stat"><span>Belum di troli</span><b>' +
-            (totals.n - totals.done) + "</b></div>" +
+            (totals.n - totals.done) +
+        "</b></div>" +
+
         '<div class="card stat dark"><span>Total estimasi belanja</span><b>' +
-            rp(totals.total) + "</b></div>" +
+            rp(totals.total) +
+        "</b></div>" +
+
     "</section>" +
 
     '<section aria-labelledby="recentTitle">' +
+
         '<div class="top">' +
             "<h2 id=\"recentTitle\">Daftar Terbaru</h2>" +
+
             (recent.length
                 ? '<button class="btn alt sm" type="button" onclick="go(\'lists\')">Lihat semua</button>'
                 : "") +
+
         "</div>" +
+
         (recent.length
             ? '<div class="lists">' + recent.map(listCard).join("") + "</div>"
             : emptyBox("Belum ada daftar belanja. Buat daftar pertama Anda.")) +
+
     "</section>";
 }
 
@@ -836,14 +1194,18 @@ function vLists() {
         .sort((a, b) => b.date.localeCompare(a.date));
 
     return '<section class="top">' +
+
         "<div>" +
             "<h1>Daftar Belanja</h1>" +
             '<div class="sub">Kelola seluruh daftar dan kebutuhan belanja.</div>' +
         "</div>" +
+
         '<button class="btn" type="button" onclick="listForm()">' +
             icon("plus") + " Tambah Daftar" +
         "</button>" +
+
     "</section>" +
+
     (lists.length
         ? '<div class="lists">' + lists.map(listCard).join("") + "</div>"
         : emptyBox("Belum ada daftar belanja."));
@@ -855,27 +1217,51 @@ function vLists() {
 
 function itemRow(list, item) {
     return '<div class="item' + (item.done ? " done" : "") + '">' +
+
         '<input type="checkbox" class="chk" aria-label="Tandai ' +
-            esc(item.name) + '" ' + (item.done ? "checked " : "") +
-            'onchange="toggle(\'' + esc(list.id) + "','" + esc(item.id) + '\')">' +
+            esc(item.name) + '" ' +
+            (item.done ? "checked " : "") +
+            'onchange="toggle(\'' + esc(list.id) + "','" +
+                esc(item.id) + '\')">' +
+
         '<div class="info">' +
-            '<div class="nm">' + esc(item.name) + "</div>" +
-            '<div class="cat">' + esc(item.cat) +
+
+            '<div class="nm">' +
+                esc(item.name) +
+            "</div>" +
+
+            '<div class="cat">' +
+                esc(item.cat) +
                 (item.note ? " · " + esc(item.note) : "") +
             "</div>" +
+
+            '<small class="item-created">' +
+                esc(formatCreatedAt(item.createdAt)) +
+            "</small>" +
+
         "</div>" +
+
         '<div class="price">' +
             esc(item.qty) + " × " + rp(item.price) +
             "<br><b>" + rp(sub(item)) + "</b>" +
         "</div>" +
+
         '<div class="row">' +
+
             '<button class="btn alt sm" type="button" aria-label="Edit barang" ' +
-                'title="Edit barang" onclick="itemForm(\'' + esc(list.id) +
-                "','" + esc(item.id) + '\')">' + icon("edit") + "</button>" +
+                'title="Edit barang" onclick="itemForm(\'' +
+                esc(list.id) + "','" + esc(item.id) + '\')">' +
+                icon("edit") +
+            "</button>" +
+
             '<button class="btn alt sm" type="button" aria-label="Hapus barang" ' +
-                'title="Hapus barang" onclick="delItem(\'' + esc(list.id) +
-                "','" + esc(item.id) + '\')">' + icon("trash") + "</button>" +
+                'title="Hapus barang" onclick="delItem(\'' +
+                esc(list.id) + "','" + esc(item.id) + '\')">' +
+                icon("trash") +
+            "</button>" +
+
         "</div>" +
+
     "</div>";
 }
 
@@ -889,6 +1275,7 @@ function vDetail() {
     if (!list) return vLists();
 
     const summary = stats(list);
+
     const todo = list.items.filter(item => !item.done);
     const done = list.items.filter(item => item.done);
 
@@ -897,61 +1284,98 @@ function vDetail() {
     "</button>" +
 
     '<section class="top" style="margin-top:24px">' +
+
         "<div>" +
             "<h1>" + esc(list.name) + "</h1>" +
-            '<div class="sub">' + formatDateTime(list.scheduledAt || (list.date + "T00:00")) +
+
+            '<div class="sub">' +
+                formatDateTime(list.scheduledAt || (list.date + "T00:00")) +
                 (list.store ? " · " + esc(list.store) : "") +
             "</div>" +
+
             (list.note
                 ? '<div class="sub">' + esc(list.note) + "</div>"
                 : "") +
+
         "</div>" +
+
         '<div class="row" style="flex-wrap:wrap">' +
+
             '<button class="btn alt sm" type="button" onclick="listForm(\'' +
-                esc(list.id) + '\')">' + icon("edit") + " Edit" + "</button>" +
+                esc(list.id) + '\')">' +
+                icon("edit") + " Edit" +
+            "</button>" +
+
             '<button class="btn alt sm" type="button" onclick="copyList(\'' +
-                esc(list.id) + '\')">' + icon("copy") + " Salin" + "</button>" +
+                esc(list.id) + '\')">' +
+                icon("copy") + " Salin" +
+            "</button>" +
+
             '<button class="btn del sm" type="button" onclick="delList(\'' +
-                esc(list.id) + '\')">' + icon("trash") + " Hapus" + "</button>" +
+                esc(list.id) + '\')">' +
+                icon("trash") + " Hapus" +
+            "</button>" +
+
         "</div>" +
+
     "</section>" +
 
     '<section class="card detail-summary">' +
+
         '<div class="row" style="justify-content:space-between">' +
-            "<b>Progres belanja</b><b>" + summary.pct + "%</b>" +
+            "<b>Progres belanja</b>" +
+            "<b>" + summary.pct + "%</b>" +
         "</div>" +
+
         '<div class="bar"><i style="width:' + summary.pct + '%"></i></div>' +
+
         '<div class="grid">' +
+
             '<div><span class="sub">Total barang</span><br><b>' +
                 summary.n + "</b></div>" +
+
             '<div><span class="sub">Sudah di troli</span><br><b>' +
                 summary.done + "</b></div>" +
+
             '<div><span class="sub">Belum di troli</span><br><b>' +
                 summary.left + "</b></div>" +
+
             '<div><span class="sub">Total estimasi</span><br><b>' +
                 rp(summary.total) + "</b></div>" +
+
             '<div><span class="sub">Harga di troli</span><br><b>' +
                 rp(summary.doneTotal) + "</b></div>" +
+
             '<div><span class="sub">Sisa estimasi</span><br><b>' +
                 rp(summary.leftTotal) + "</b></div>" +
+
         "</div>" +
+
     "</section>" +
 
     '<button class="btn" type="button" onclick="itemForm(\'' +
-        esc(list.id) + '\')">' + icon("plus") + " Tambah Barang" + "</button>" +
+        esc(list.id) + '\')">' +
+        icon("plus") + " Tambah Barang" +
+    "</button>" +
 
     '<h3 class="sec">Belum Masuk Troli (' + todo.length + ")</h3>" +
+
     '<section class="card">' +
+
         (todo.length
             ? todo.map(item => itemRow(list, item)).join("")
             : '<p class="sub">Semua barang sudah dicentang.</p>') +
+
     "</section>" +
 
     '<h3 class="sec">Sudah Masuk Troli (' + done.length + ")</h3>" +
+
     '<section class="card">' +
+
         (done.length
             ? done.map(item => itemRow(list, item)).join("")
             : '<p class="sub">Belum ada barang yang dicentang.</p>') +
+
     "</section>";
 }
 
@@ -966,55 +1390,88 @@ function vHist() {
         const name = String(list.name || "").toLowerCase();
         const store = String(list.store || "").toLowerCase();
 
-        return (!query || name.includes(query) || store.includes(query)) &&
+        return (
+            (!query || name.includes(query) || store.includes(query)) &&
             (!state.from || list.date >= state.from) &&
-            (!state.to || list.date <= state.to);
+            (!state.to || list.date <= state.to)
+        );
     }).sort((a, b) => b.date.localeCompare(a.date));
 
     const rows = lists.map(list => {
         const summary = stats(list);
+
         const complete = summary.n > 0 && summary.pct === 100;
 
         return "<tr>" +
+
             '<td><button type="button" class="history-link" onclick="go(\'detail\',\'' +
-                esc(list.id) + '\')">' + esc(list.name) + "</button></td>" +
-            "<td>" + formatDateTime(list.scheduledAt || (list.date + "T00:00")) + "</td>" +
+                esc(list.id) + '\')">' +
+                esc(list.name) +
+            "</button></td>" +
+
+            "<td>" +
+                formatDateTime(list.scheduledAt || (list.date + "T00:00")) +
+            "</td>" +
+
             "<td>" + esc(list.store || "-") + "</td>" +
+
             "<td>" + summary.n + "</td>" +
+
             "<td>" + rp(summary.total) + "</td>" +
+
             '<td><span class="tag' + (complete ? " ok" : "") + '">' +
                 (complete ? "Selesai" : summary.pct + "%") +
             "</span></td>" +
+
         "</tr>";
     }).join("");
 
     return '<section class="top">' +
+
         "<div>" +
             "<h1>Riwayat Belanja</h1>" +
             '<div class="sub">Cari daftar dan saring berdasarkan tanggal.</div>' +
         "</div>" +
+
     "</section>" +
 
     '<section class="filters" aria-label="Filter riwayat">' +
+
         '<input id="historyQuery" type="search" placeholder="Cari nama daftar atau toko" value="' +
             esc(state.q) + '" aria-label="Cari nama daftar atau toko">' +
-        '<input id="historyFrom" type="date" value="' + esc(state.from) +
-            '" aria-label="Tanggal mulai" title="Dari tanggal">' +
-        '<input id="historyTo" type="date" value="' + esc(state.to) +
-            '" aria-label="Tanggal akhir" title="Sampai tanggal">' +
+
+        '<input id="historyFrom" type="date" value="' +
+            esc(state.from) + '" aria-label="Tanggal mulai" title="Dari tanggal">' +
+
+        '<input id="historyTo" type="date" value="' +
+            esc(state.to) + '" aria-label="Tanggal akhir" title="Sampai tanggal">' +
+
         '<button class="btn alt" id="historyReset" type="button">Reset</button>' +
+
     "</section>" +
 
     (lists.length
-        ? '<section class="card tw"><table style="width:100%;border-collapse:collapse;font-size:13px">' +
-            "<thead><tr>" +
-                "<th>Daftar</th><th>Tanggal</th><th>Toko</th>" +
-                "<th>Barang</th><th>Total</th><th>Status</th>" +
-            "</tr></thead>" +
-            "<tbody>" + rows + "</tbody>" +
-        "</table></section>"
-        : '<section class="card empty"><div class="em">' + icon("clock") +
-            "</div><p>Tidak ada riwayat yang cocok dengan filter.</p></section>");
+        ? '<section class="card tw">' +
+            '<table style="width:100%;border-collapse:collapse;font-size:13px">' +
+
+                "<thead><tr>" +
+                    "<th>Daftar</th>" +
+                    "<th>Tanggal</th>" +
+                    "<th>Toko</th>" +
+                    "<th>Barang</th>" +
+                    "<th>Total</th>" +
+                    "<th>Status</th>" +
+                "</tr></thead>" +
+
+                "<tbody>" + rows + "</tbody>" +
+
+            "</table>" +
+        "</section>"
+
+        : '<section class="card empty">' +
+            '<div class="em">' + icon("clock") + "</div>" +
+            "<p>Tidak ada riwayat yang cocok dengan filter.</p>" +
+        "</section>");
 }
 
 /* =========================================
@@ -1022,7 +1479,8 @@ function vHist() {
    ========================================= */
 
 function vSettings() {
-    const activeTheme = document.documentElement.dataset.theme || DEFAULT_THEME;
+    const activeTheme =
+        document.documentElement.dataset.theme || DEFAULT_THEME;
 
     const cards = THEMES.map(theme => {
         const active = theme.id === activeTheme;
@@ -1031,45 +1489,78 @@ function vSettings() {
             (active ? " active" : "") +
             '" data-theme-choice="' + esc(theme.id) + '"' +
             ' aria-pressed="' + active + '">' +
+
             '<div class="theme-card-head">' +
-                '<span class="theme-card-title">' + esc(theme.name) + "</span>" +
+
+                '<span class="theme-card-title">' +
+                    esc(theme.name) +
+                "</span>" +
+
                 (active
-                    ? '<span class="theme-status">' + icon("check") + " Aktif</span>"
+                    ? '<span class="theme-status">' +
+                        icon("check") + " Aktif" +
+                    "</span>"
+
                     : '<span class="theme-status theme-status-placeholder">' +
-                        icon("check") + " Aktif</span>") +
+                        icon("check") + " Aktif" +
+                    "</span>") +
+
             "</div>" +
-            '<div class="theme-card-description">' + esc(theme.description) + "</div>" +
+
+            '<div class="theme-card-description">' +
+                esc(theme.description) +
+            "</div>" +
+
             '<div class="swatches" aria-label="Pratinjau warna">' +
+
                 theme.colors.map((color, index) =>
                     '<span class="swatch" title="' + esc(color) +
                     '" style="background:' + esc(color) +
                     '" aria-label="Warna ' + (index + 1) + '"></span>'
                 ).join("") +
+
             "</div>" +
+
         "</button>";
     }).join("");
 
     return '<section class="top">' +
+
         "<div>" +
             "<h1>Settings</h1>" +
             '<div class="sub">Sesuaikan tampilan aplikasi dengan preferensi Anda.</div>' +
         "</div>" +
+
     "</section>" +
 
     '<section aria-labelledby="themeHeading">' +
+
         "<h2 id=\"themeHeading\">Theme Customization</h2>" +
-        '<p class="theme-intro">Pilih tema untuk mengubah warna latar, kartu, tombol, teks, dan elemen antarmuka. Pilihan akan tersimpan otomatis.</p>' +
+
+        '<p class="theme-intro">' +
+            "Pilih tema untuk mengubah warna latar, kartu, tombol, teks, dan elemen antarmuka. Pilihan akan tersimpan otomatis." +
+        "</p>" +
+
         '<div class="theme-grid">' + cards + "</div>" +
+
     "</section>" +
 
     '<section class="settings-section">' +
+
         "<h2>Tema awal</h2>" +
-        '<p class="settings-note">Gunakan Cherry Blossom untuk kembali ke palet warna asli aplikasi.</p>' +
+
+        '<p class="settings-note">' +
+            "Gunakan Cherry Blossom untuk kembali ke palet warna asli aplikasi." +
+        "</p>" +
+
         '<div style="margin-top:14px">' +
+
             '<button class="btn alt" type="button" id="resetTheme">' +
                 icon("palette") + " Kembalikan Tema Awal" +
             "</button>" +
+
         "</div>" +
+
     "</section>";
 }
 
@@ -1086,6 +1577,7 @@ function bindHistoryEvents() {
     if (queryInput) {
         queryInput.addEventListener("input", () => {
             const cursor = queryInput.selectionStart;
+
             state.q = queryInput.value;
 
             const start = queryInput.selectionStart;
@@ -1094,7 +1586,9 @@ function bindHistoryEvents() {
             render();
 
             const nextInput = document.getElementById("historyQuery");
+
             nextInput.focus();
+
             nextInput.setSelectionRange(
                 start == null ? cursor : start,
                 end == null ? cursor : end
@@ -1121,6 +1615,7 @@ function bindHistoryEvents() {
             state.q = "";
             state.from = "";
             state.to = "";
+
             render();
         });
     }
@@ -1155,12 +1650,16 @@ function render() {
     };
 
     const renderView = views[page] || vDash;
+
     view.innerHTML = renderView();
 
     document.querySelectorAll(".nav").forEach(button => {
         const selectedPage = page === "detail" ? "lists" : page;
 
-        button.classList.toggle("on", button.dataset.p === selectedPage);
+        button.classList.toggle(
+            "on",
+            button.dataset.p === selectedPage
+        );
 
         if (button.dataset.p === selectedPage) {
             button.setAttribute("aria-current", "page");
@@ -1169,8 +1668,37 @@ function render() {
         }
     });
 
-    if (page === "hist") bindHistoryEvents();
-    if (page === "settings") bindSettingsEvents();
+    if (page === "hist") {
+        bindHistoryEvents();
+    }
+
+    if (page === "settings") {
+        bindSettingsEvents();
+    }
+}
+
+/* =========================================
+   SERVICE WORKER
+   ========================================= */
+
+function registerServiceWorker() {
+    if ("serviceWorker" in navigator) {
+        window.addEventListener("load", () => {
+            navigator.serviceWorker.register("./service-worker.js")
+                .then(registration => {
+                    console.log(
+                        "Service Worker berhasil didaftarkan:",
+                        registration.scope
+                    );
+                })
+                .catch(error => {
+                    console.error(
+                        "Service Worker gagal didaftarkan:",
+                        error
+                    );
+                });
+        });
+    }
 }
 
 /* =========================================
@@ -1181,6 +1709,7 @@ function init() {
     loadData();
 
     const theme = loadTheme();
+
     applyTheme(theme);
 
     document.querySelectorAll(".nav").forEach(button => {
@@ -1210,6 +1739,7 @@ function init() {
     }
 
     render();
+    registerServiceWorker();
 }
 
 document.addEventListener("DOMContentLoaded", init);
